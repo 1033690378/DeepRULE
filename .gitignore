@@ -1,0 +1,59 @@
+# =====================================================================
+# .gitignore —— Deep-RULE2_lite（Python + 大模型实验项目）
+# 基本语法：# 开头为注释；以 / 结尾表示目录；* 匹配任意名称；
+#           以 ! 开头表示取反（强制保留）
+# =====================================================================
+
+# ---------- Python 解释器缓存 ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# ---------- 虚拟环境 ----------
+.venv/
+venv/
+env/
+ENV/
+
+# ---------- 打包与分发 ----------
+build/
+dist/
+*.egg-info/
+*.egg
+
+# ---------- 测试与覆盖率 ----------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+
+# ---------- Jupyter ----------
+.ipynb_checkpoints/
+
+# ---------- 编辑器 / IDE ----------
+.idea/
+.vscode/
+*.swp
+
+# ---------- 操作系统杂项 ----------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---------- 环境变量 / 密钥 / 日志 ----------
+.env
+.env.*
+*.log
+
+# ---------- 本项目：含 README.md 的根文件夹，只忽略其下子目录，自动保留 README.md ----------
+model/*/
+checkpoints/*/
+results/*/
+
+# ---------- 本项目：data 只忽略 RWKU 子目录，保留 data/RWKU/README.md；TOFU/DUET/WMDP 纳入 ----------
+data/RWKU/*/
+
+# ---------- 本项目：check 分析产物忽略，自动保留 analyze_results.py ----------
+check/*/
