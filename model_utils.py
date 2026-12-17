@@ -145,12 +145,16 @@ def unfreeze_decoder_layers(model, layer_ids):
     print("已解冻层:", sorted(layer_ids), "可训练参数量:", trainable)
 
 
-def make_optimizer(model, lr, cfg):
+def make_optimizer(model, lr, cfg, optim_type=None):
     """
-    构造优化器：优先 8 bit 分页 AdamW（显存约为普通 AdamW 的 1/4），
-    若 bitsandbytes 不可用则退回普通 AdamW。
+    构造优化器：
+    - optim_type="sgd"：普通 SGD（RepSelect 官方口径，直接作用于过滤梯度）；
+    - 默认优先 8 bit 分页 AdamW（显存约为普通 AdamW 的 1/4），
+      若 bitsandbytes 不可用则退回普通 AdamW。
     """
     params = [p for p in model.parameters() if p.requires_grad]
+    if optim_type == "sgd":
+        return torch.optim.SGD(params, lr=lr, weight_decay=0.0)
     if cfg.use_8bit_optimizer:
         try:
             import bitsandbytes as bnb

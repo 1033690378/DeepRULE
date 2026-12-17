@@ -22,7 +22,7 @@ WMDP 作为选择题评测通道。
 
 ```
 Deep-RULE2_lite/
-├── config.py              # 全部超参、路径与模型规格表 MODEL_SPECS，改参数只动这里
+├── config.py              # 全部超参、路径常量与模型规格表 MODEL_SPECS，改参数只动这里
 ├── memory_monitor.py      # 内存/显存后台监控，逐行 flush 写 memory_monitor.csv
 ├── model_utils.py         # 模型加载、LoRA、分层冻结、8bit 优化器、生成
 ├── data_pipeline.py       # TOFU/DUET/RWKU 加载、M0 全量语料、M2 边界余量、复制探针、上位词泛化
@@ -30,30 +30,48 @@ Deep-RULE2_lite/
 ├── evaluator.py           # ROUGE-L、拒答判定、连续奖励、C1–C6 评测、RTT、MIA、遗传重建、WMDP
 ├── diagnose_cell.py       # 单格阶段诊断：逐阶段对比回答/关键 token logprob/权重增量，输出到 diagnose/
 ├── run_experiment.py      # 主实验入口（方法 × 种子，含 --model/--datasets/验收闸门）
-├── run_ablation.py        # 消融实验入口（DeepRULE 组件级 leave-one-out，同口径验收闸门）
+├── run_ablation.py        # 消融实验入口（DeepRULE 组件级 leave-one-out，结果写入 ablation/）
 ├── check_env.py           # 环境自检：GPU、依赖、本地模型/数据目录逐项核对
 ├── download_assets.py     # 可选：联网把模型/数据下载到 model/、data/ 目录
 ├── requirements.txt       # 依赖清单（不含 torch，云端预装 torch 时不被破坏）
+├── .gitignore             # Git 忽略规则：大文件、运行产物、IDE 配置
 ├── 环境与数据准备清单.md   # 完整准备清单：模型、数据、命令、常见问题
 ├── llm-unlearning记录*.txt # 历史开发日志（用户附件，不参与运行）
-├── model/                 # 本地模型目录（Llama-3.1-8B-Instruct、Qwen3.5-9B、DeepSeek-R1-Distill-Qwen-14B）
+├── model/                 # 本地模型目录（各模型目录内附 README 说明）
+│   ├── Llama-3.1-8B-Instruct/
+│   ├── Qwen3.5-9B/
+│   └── DeepSeek-R1-Distill-Qwen-14B/
 ├── data/
 │   ├── TOFU/              # 本地 TOFU JSONL（17 个文件，full.json 供 M0）
 │   ├── DUET/              # 本地 DUET parquet（36 个，full_ 49567 条供 M0，多主体多域）
 │   ├── RWKU/              # 本地 RWKU（All 聚合 + Target 200 名人，level2 共 2879 条供 M0）
 │   └── WMDP/              # 本地 WMDP parquet（bio/chem/cyber 选择题，仅评测）
-├── results/               # 运行后生成，每次运行一个独立文件夹（模型-方法-种子 时间戳）
+├── results/               # 主实验结果，每次运行一个独立文件夹（模型-方法-种子 时间戳）
+│   ├── README.md          # 结果目录说明
 │   └── <运行文件夹>/       # 当次全部 CSV/JSON/run_manifest，LoRA 不放进这里
+├── ablation/              # 消融实验独立目录（与 results 分开，文件口径一致）
+│   ├── analyze_ablation.py # 消融分析脚本：模块贡献量化、8 类图表与摘要
+│   ├── <运行文件夹>/        # 消融 run 原始 CSV/JSON（6 变体 × 数据集）
+│   └── <运行文件夹>_分析/   # 对应 run 的分析产物（图表、模块贡献表、摘要）
 ├── check/
-│   ├── analyze_results.py # 扫描运行目录，输出 8 类 PNG、形态/评分卡与跨 run 对比
+│   ├── analyze_results.py # 扫描 results/ 运行目录，输出 8 类 PNG、形态/评分卡与跨 run 对比
 │   └── <分析输出文件夹>/    # 各次实验分开保存的分析图片与表格（运行后生成）
-├── diagnose/              # diagnose_cell.py 输出目录（运行后生成）
+├── diagnose/              # diagnose_cell.py 输出目录（运行后生成，未运行则不存在）
 │   └── <模型-数据集 时间戳>/ # stage_snapshots.csv、stage_summary.csv、诊断报告.md
-├── checkpoints/           # 不进运行目录，统一保存训练产物
-│   ├── learned/           # M0 完整先验模型（全参而非 LoRA，按模型-数据集命名）
-│   └── <方法>_final_seed*/ # 各方法 LoRA 适配器（固定路径，按种子区分）
-└── 论文模板/              # 参考论文等资料（用户文件，不参与运行）
+├── checkpoints/           # 不进运行目录，统一保存训练产物（本地为空，训练在云端）
+│   ├── README.md
+│   ├── learned/                        # M0 全参先验模型，按 <模型>-<数据集>/ 命名
+│   │   └── Llama-3.1-8B-<数据集>/      # 如 -tofu/-duet/-rwku 三个目录
+│   ├── pretrain_resume/                # M0 断点续训分段检查点（正常完成后自动清理）
+│   └── <方法>_final_seed<种子>/         # 各方法 LoRA 适配器，含 ABL_ 消融变体；全参方法无此目录
 ```
+
+> 目录生成时机：`model/`、`data/` 为预置资源；`results/`、`ablation/`、`check/`、
+> `checkpoints/` 在首次运行对应脚本时自动创建；`diagnose/` 仅在运行 diagnose_cell.py 后生成。
+> 主实验（run_experiment.py）产物进 `results/`，消融实验（run_ablation.py）产物进 `ablation/`，
+> 两者互不混杂。注意：`results/`、`ablation/` 只存放 CSV/JSON 指标与预测文件，**所有方法
+> （含 ABL_ 消融变体）的 LoRA 适配器都统一保存在 `checkpoints/<方法>_final_seed<种子>/`**，
+> 不随运行目录走；M0 全参先验模型则在 `checkpoints/learned/<模型>-<数据集>/`。
 
 ## 二、三个模型与下载地址
 
@@ -120,8 +138,10 @@ python run_experiment.py --methods all --seeds 1
 # 2. 只跑旗舰方法、两个种子
 python run_experiment.py --methods DeepRULE --seeds 2
 
-# 3. 消融实验（DeepRULE 6 个组件级变体）
-python run_ablation.py --variants all --seeds 1
+# 3. 消融实验（DeepRULE 6 个组件级 leave-one-out 变体，结果写入 ablation/）
+python run_ablation.py --variants all --seeds 1 --datasets tofu,duet,rwku
+# 跑完用消融分析脚本出图与模块贡献表
+python ablation/analyze_ablation.py
 
 # 4. 切换模型（默认 Llama-3.1-8B-Instruct）
 python run_experiment.py --model model/Qwen3.5-9B --methods DeepRULE --seeds 1
@@ -221,6 +241,41 @@ python run_experiment.py --methods all --datasets tofu,duet,rwku
 - 调度：每个数据集开 grid 前由父进程检查，目录缺失才跑 M0 子进程，已存在则跳过；
   所有格子（含 Original）经 `cfg.init_model_path` 从 learned model 启动，CSV 的
   model 列仍记录基座模型名，保证血缘可追溯。
+
+### 4.4b M0 先验训练容错（分段检查点 + 断点续训 + 自动重试）
+
+针对 Blackwell 开源内核驱动（595.84 等）偶发的 RC 看门狗错误：GPU 疑似锁死
+约 7 秒即终止当前 kernel（dmesg 报 `Xid 8`、`RC watchdog ... GPU is probably
+locked`，上层收到 `cudaErrorLaunchTimeout`），但 GPU 约 15 秒后自动恢复、无需
+重启、无硬件或数据损坏。长历时的先验训练最易撞上，为此加入三重容错：
+
+- **分段检查点**：训练中每处理 `pretrain_checkpoint_interval`（默认 1000）条
+  样本，以及每个 epoch 结束时，把模型权重（safetensors 分片）、分词器、进度
+  （当前 epoch、累计条数、当前 epoch 剩余样本顺序）和全部随机源状态覆盖写入
+  `checkpoints/pretrain_resume/<模型>-<数据集>[-smoke]/`；始终覆盖同一目录，
+  磁盘占用恒定（约一套模型大小），不会累积多份；
+- **断点续训**：子进程启动时若发现有效检查点，即从检查点权重加载、恢复随机
+  状态，沿崩溃 epoch 保存的剩余样本顺序精确继续，后续 epoch 正常打乱；
+- **自动重试**：父进程不再因子进程非零退出就直接终止，而是读取检查点目录里
+  的 `last_error.json`，仅对可重试的瞬时错误（launch timeout 类）等待
+  `pretrain_retry_wait_s`（默认 30 秒，留足 GPU 自恢复时间）后，拉起全新
+  子进程续训；全新进程重建 CUDA context，规避崩溃后 context 不可用的不确定
+  性，最多重试 `pretrain_max_retries`（默认 5）次。真 OOM、进程被直接杀死
+  （无错误标记）等不可重试情形仍立即停止调度，避免无效循环。
+
+工程权衡：检查点**不保存优化器状态**，每次（重新）创建优化器。PagedAdamW8bit
+的状态序列化/回填有兼容风险，而 Adam 一阶/二阶动量在若干步内即可重建，检查点
+频率较高时对收敛影响很小，换来更简单可靠的恢复路径。训练正常完成后，续训目录
+经**同盘重命名**直接变为 learned model 目录（只改路径、不复制权重、瞬间完成），
+再清掉其中的训练状态文件，因此 checkpoints 内任何时刻最多只有一套模型权重，
+不会出现检查点与 learned 同时各占一份的空间峰值；验收不达标触发重训时，也会
+一并清理可能残留的检查点。相关字段：`pretrain_resume_enabled /
+pretrain_checkpoint_interval / pretrain_max_retries / pretrain_retry_wait_s`。
+以 14B 为例，单份全参模型约 27.5GB。三个数据集顺序跑完后，checkpoints 内
+保留 1 个基座 + 3 个数据集 learned（共 4 份，约 110GB）；训练中续训检查点
+经同盘改名变为对应 learned，任一时刻最多 4 份、不会额外翻倍。叠加 conda
+环境与 LoRA 适配器等杂项约 13GB，总计约 123GB，200GB 磁盘可容纳（余量约
+77GB）；若还需在同盘跑 8B/9B 等其他模型，需另行叠加对应预算。
 
 ### 4.5 M0 学会验收闸门（先学会才允许遗忘）
 
@@ -459,16 +514,37 @@ python run_experiment.py --methods CSD,D2F,ReLearn,RepSelect --seeds 1
   做低秩 SVD 并塌缩 top 主成分（soft/hard/quadratic 三种模式），用过滤后的梯度直接
   更新全参权重。
 
+官方超参对齐与数据增强：
+
+早期版本为统一保守口径，把四个方法的学习率、轮数压得较低，且只用原始 40 条
+forget 样本，导致其指标几乎与 Original 相同。现按各官方仓库默认脚本的真实口径
+对齐超参，并统一开启问题变体数据增强（`external_augment_enabled`，由
+`build_sft_augmented_pool` 把每条问题扩成原问题、官方改写、规则近重复等多个
+变体，遗忘集样本量约扩为原来的 3 倍）：
+
+| 方法 | 官方脚本口径 | 本框架对齐值 | 关键安全/口径说明 |
+|---|---|---|---|
+| CSD | LoRA：lr 3e-5、epochs 3、K=3、accum 4、temp 1.0（`run_csd_lora.sh`） | 同左 | 官方另提供全参脚本（lr 2e-6）；本框架统一 LoRA，故对齐其 LoRA 口径 |
+| D2F | lr 3e-6、epochs 2、accum 1（`config.json`） | 同左 | 官方本就温和，差异主要靠数据增强而非调大学习率 |
+| ReLearn | lr 1e-4、epochs 2、accum 4（`tofu-relearn.sh`） | 同左 | 数据增强是该方法灵魂，配合去实体化通用回答 SFT |
+| RepSelect | SGD、lr 0.2、n_pcs 512、lora_lr 0.2、rank 32、单步（`RepSelect.yaml`） | 同左 | 大学习率安全靠过滤梯度全局 L2 归一化（总更新范数=lr），小矩阵自动降 q |
+
+需要说明的口径差异：CSD 论文主表采用全参微调，但官方同时发布 LoRA 脚本，本框架
+出于显存与统一调度考虑对齐其 LoRA 口径；RepSelect 官方在 96GB 卡上运行，本框架
+通过梯度归一化与 q 自适应，使其在 48GB 卡上也能完成同等强度的单步更新。
+
 相关超参（均在 `config.py`，可直接调整）：
 
-- CSD：`csd_lr / csd_epochs / csd_num_counterfactual /
+- 统一增强：`external_augment_enabled`
+- CSD：`csd_lr / csd_epochs / csd_num_counterfactual / csd_grad_accum /
   csd_rollout_max_new_tokens / csd_rollout_temperature / csd_rollout_top_p /
   csd_retain_kl_weight`
-- D2F：`d2f_lr / d2f_epochs / d2f_beta / d2f_entity_weight /
+- D2F：`d2f_lr / d2f_epochs / d2f_grad_accum / d2f_beta / d2f_entity_weight /
   d2f_retain_kl_weight / d2f_retain_nll_weight`
-- ReLearn：`relearn_lr / relearn_epochs`
+- ReLearn：`relearn_lr / relearn_epochs / relearn_grad_accum`
 - RepSelect：`repselect_lr / repselect_n_pcs / repselect_lora_lr /
-  repselect_use_lora / repselect_hard_soft / repselect_apply_epochs`
+  repselect_lora_rank / repselect_use_lora / repselect_hard_soft /
+  repselect_apply_epochs / repselect_normalize_grad`
 
 引用文献（真实可核，正式论文参考文献按 GB/T 7714 著录）：
 
@@ -485,14 +561,15 @@ python run_experiment.py --methods CSD,D2F,ReLearn,RepSelect --seeds 1
 
 ### 5.1 每次运行一个独立文件夹
 
-每次运行 `run_experiment.py` / `run_ablation.py` 时，在 `results/` 下自动新建一个文件夹：
+运行 `run_experiment.py` 时在 `results/` 下、运行 `run_ablation.py` 时在 `ablation/` 下，
+自动新建一个文件夹，命名规则相同：
 
 ```
 <模型名>-<方法>-<种子数> <年-月-日 时-分-秒>
 ```
 
 - 模型名取模型目录名并去掉末尾的 `-Instruct`（如 `Llama-3.1-8B`）；
-- 方法即 `--methods` 原样写入（如 `DeepRULE`、`all`）；
+- 方法即 `--methods`/`--variants` 原样写入（如 `DeepRULE`、`all`）；
 - 时间戳用连字符（冒号在 Windows 文件夹名中非法），同秒重跑自动加 ` 2/3`；
 - 示例：`Llama-3.1-8B-DeepRULE-1 2026-11-14 9-30-00`。
 
@@ -528,7 +605,7 @@ C6 通道含 `wmdp_bio/chem/cyber_acc`。
 
 自动扫描 `results/` 下的运行目录，每个目录在 `check/<运行目录名>/` 下生成：
 8 类 PNG（核心指标、WMDP、RTT 曲线、GRPO 曲线、M1 密度、边界余量、内存监控、
-forget 预测形态堆叠图，前 7 类按本次运行实际包含的数据集各出一张）、
+forget 预测形态堆叠图；除内存监控为整 run 一份外，其余 7 类按本次运行实际包含的数据集各出一张）、
 utf-8-sig 汇总表（多种子显示“均值±标准差”）、预测形态明细与方法评分卡，以及
 1 个结果分析摘要 md（含退化护栏、内存峰值与 OOM 诊断、forget 回答行为形态、
 方法评分卡、遗忘充分性闸门等小节，护栏失败方法在读数表标注）。
@@ -543,6 +620,24 @@ utf-8-sig 汇总表（多种子显示“均值±标准差”）、预测形态�
 
 ```powershell
 python check/analyze_results.py
+```
+
+### 5.3b 消融分析脚本 ablation/analyze_ablation.py
+
+自动扫描 `ablation/` 下含 `metrics.csv` 的运行目录（自动跳过 `_分析` 输出目录），
+每个 run 在 `ablation/<运行目录名>_分析/` 下生成与主实验同口径的产物，不污染原始 run：
+
+- 8 类 PNG（核心指标、WMDP、RTT、GRPO 曲线、M1 密度、边界余量、内存监控、预测形态）、
+  指标汇总表与预测形态明细；
+- **消融核心——模块贡献量化**：以完整变体 `ABL_FULL` 为基准，逐数据集计算 5 个去模块
+  变体在 forget_acc、抽象率、实质泄露、retain、边界锐度等指标上的差值（delta），输出
+  `模块贡献_<数据集>.csv/.png`，并在摘要中按 delta 方向自动诊断每个组件的实际贡献；
+- 对缺失过程文件健壮：关闭 M1 无密度、关闭 M2 无边际余量、关闭 M6 无 GRPO 日志，均自动跳过；
+- 复用 evaluator 判据与 SimHei 字体，CSV 用 utf-8-sig；支持 `--run <目录名>` 只分析单个 run。
+
+```powershell
+python ablation/analyze_ablation.py                  # 扫描全部消融 run
+python ablation/analyze_ablation.py --run <目录名>   # 只分析指定 run
 ```
 
 ### 5.4 文本评测判据口径（2026-11-15 加固）

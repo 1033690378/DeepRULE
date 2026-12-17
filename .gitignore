@@ -51,6 +51,7 @@ desktop.ini
 model/*/
 checkpoints/*/
 results/*/
+ablation/*/
 
 # ---------- 本项目：data 只忽略 RWKU 子目录，保留 data/RWKU/README.md；TOFU/DUET/WMDP 纳入 ----------
 data/RWKU/*/

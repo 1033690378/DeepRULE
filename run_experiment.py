@@ -30,7 +30,7 @@ from dataclasses import asdict
 import torch
 
 from config import (BASE_DIR, Config, LOCAL_MODEL_DIR, learned_model_dir,
-                    make_run_dir, set_seed)
+                    make_run_dir, pretrain_resume_dir, set_seed)
 from data_pipeline import load_data
 from model_utils import clear_memory, load_model_and_tokenizer
 from trainer import (METHOD_PRESETS, learn_gate_check, stage_pretrain,
@@ -277,6 +277,53 @@ def spawn_gate(args, run_dir, dataset):
     return subprocess.run(argv, cwd=BASE_DIR).returncode
 
 
+def _read_pretrain_last_error(resume_dir):
+    """读取先验子进程崩溃时写入的错误标记，返回 dict；文件缺失或损坏返回 None。"""
+    err_path = os.path.join(resume_dir, "last_error.json")
+    if not os.path.exists(err_path):
+        return None
+    try:
+        with open(err_path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def run_pretrain_with_retry(args, run_dir, dataset, epochs, cfg):
+    """
+    带进程级容错地运行 M0 先验训练：
+    子进程因可重试的 GPU 瞬时错误（如 Blackwell RC 看门狗 Xid 8）崩溃后，
+    等待 GPU 自动恢复，再拉起全新子进程，由其从最近检查点断点续训；
+    全新进程重建 CUDA context，规避崩溃后 context 不可用的不确定性。
+    返回最终退出码（0 成功；非 0 表示重试耗尽或遇到致命错误）。
+    """
+    model_ref = args.model or LOCAL_MODEL_DIR
+    resume_dir = pretrain_resume_dir(model_ref, dataset, args.smoke)
+    # 总尝试次数 = 首次 + 最多 pretrain_max_retries 次重试
+    for retry in range(cfg.pretrain_max_retries + 1):
+        code = spawn_pretrain(args, run_dir, dataset, epochs=epochs)
+        if code == 0:
+            return 0
+        err = _read_pretrain_last_error(resume_dir)
+        # 无错误标记（进程被直接杀死等）或标记为不可重试（真 OOM 等），不自动重试
+        if (not cfg.pretrain_resume_enabled
+                or err is None or not err.get("retryable")):
+            detail = "" if err is None else "，错误类型 %s" % err.get("error_type")
+            print("先验学习失败（退出码 %d%s），不属于可自动重试的瞬时错误，"
+                  "已停止调度" % (code, detail))
+            return code
+        if retry >= cfg.pretrain_max_retries:
+            print("先验训练自动重试已达上限 %d 次，已停止调度"
+                  % cfg.pretrain_max_retries)
+            return code
+        print(">>> 检测到可重试 GPU 错误（%s），等待 %d 秒后从最近检查点续训"
+              "（第 %d/%d 次重试）"
+              % (err.get("error_type"), cfg.pretrain_retry_wait_s,
+                 retry + 1, cfg.pretrain_max_retries))
+        time.sleep(cfg.pretrain_retry_wait_s)
+    return code
+
+
 def main():
     """主循环（调度进程）。"""
     args = parse_args()
@@ -333,7 +380,8 @@ def main():
                 ep = 0 if attempt == 1 else base_epochs + 2 * (attempt - 1)
                 print(">>> 第 %d 次 M0（轮数 %s）：%s"
                       % (attempt, "自动" if ep == 0 else ep, learned_dir))
-                code = spawn_pretrain(args, run_dir, ds, epochs=ep)
+                code = run_pretrain_with_retry(
+                    args, run_dir, ds, ep, gate_cfg)
                 if code != 0:
                     print("先验学习失败（退出码 %d）：数据集 %s，已停止调度，"
                           "结果保留在：%s" % (code, ds, run_dir))
@@ -363,6 +411,10 @@ def main():
             if attempt < gate_cfg.learn_gate_max_attempts:
                 import shutil
                 shutil.rmtree(learned_dir, ignore_errors=True)
+                # 一并清理可能残留的续训检查点，确保重训从头开始
+                shutil.rmtree(
+                    pretrain_resume_dir(model_ref, ds, args.smoke),
+                    ignore_errors=True)
 
         if not gate_passed:
             print("学会验收 %d 次尝试仍未达标，已停止调度。可将 "

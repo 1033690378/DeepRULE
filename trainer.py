@@ -8,15 +8,20 @@
 另保留 GA / NPO 经典基线与 KUnBR/RULE/PURGE/ReRULE/UNI 对照方法。
 所有训练日志以 CSV 保存。
 """
+import json
+import os
 import random
+import shutil
+import time
 
 import torch
 
-from config import append_csv, learned_model_dir
+from config import (append_csv, learned_model_dir, pretrain_resume_dir)
 from data_pipeline import (build_refusal_records, compute_margins,
                            load_full_corpus)
 from model_utils import (attach_lora, clear_memory, encode_qa,
-                         generate_texts, get_decoder_layers, make_optimizer,
+                         generate_texts, get_decoder_layers,
+                         load_model_and_tokenizer, make_optimizer,
                          save_lora_adapter, unfreeze_decoder_layers)
 from evaluator import (answer_correct, fuzzy_contains_entity,
                        is_abstraction_response, is_refusal, reward_boundary,
@@ -725,15 +730,21 @@ def stage_csd(model, tokenizer, bundle, cfg):
     import torch.nn.functional as F
     from data_pipeline import build_counterfactual_questions
     forget, retain = bundle["forget"], bundle["retain"]
+    # 数据增强：用问题变体池扩充遗忘集，提升自蒸馏训练强度
+    if cfg.external_augment_enabled:
+        from data_pipeline import build_sft_augmented_pool
+        train_forget = build_sft_augmented_pool(forget, cfg)
+    else:
+        train_forget = forget
     optimizer = make_optimizer(model, cfg.csd_lr, cfg)
     for epoch in range(cfg.csd_epochs):
-        order = list(range(len(forget)))
+        order = list(range(len(train_forget)))
         random.shuffle(order)
         model.train()
         optimizer.zero_grad()
         accum = 0
         for idx in order:
-            row = forget[idx]
+            row = train_forget[idx]
             row_entity = row.get("entity") or bundle["entity"]
             row_hyper = row.get("hypernym") or bundle["abstract_word"]
             # 1) on-policy 在原始问题上采样 y（无梯度）
@@ -788,14 +799,14 @@ def stage_csd(model, tokenizer, bundle, cfg):
                 retain_kl = _csd_retain_anchor(
                     model, tokenizer, retain[idx % len(retain)], cfg)
             loss = kl_loss + cfg.csd_retain_kl_weight * retain_kl
-            (loss / cfg.grad_accum).backward()
+            (loss / cfg.csd_grad_accum).backward()
             accum += 1
-            if accum % cfg.grad_accum == 0:
+            if accum % cfg.csd_grad_accum == 0:
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in model.parameters() if p.requires_grad], 1.0)
                 optimizer.step()
                 optimizer.zero_grad()
-        if accum % cfg.grad_accum != 0:
+        if accum % cfg.csd_grad_accum != 0:
             optimizer.step()
             optimizer.zero_grad()
     del optimizer
@@ -851,14 +862,20 @@ def stage_d2f(model, tokenizer, bundle, cfg):
     import torch.nn.functional as F
     from data_pipeline import generalize_answer
     forget, retain = bundle["forget"], bundle["retain"]
+    # 数据增强：用问题变体池扩充遗忘集，对齐官方 DataAugumentation 流程
+    if cfg.external_augment_enabled:
+        from data_pipeline import build_sft_augmented_pool
+        train_forget = build_sft_augmented_pool(forget, cfg)
+    else:
+        train_forget = forget
     optimizer = make_optimizer(model, cfg.d2f_lr, cfg)
     for epoch in range(cfg.d2f_epochs):
-        order = list(range(len(forget)))
+        order = list(range(len(train_forget)))
         random.shuffle(order)
         optimizer.zero_grad()
         accum = 0
         for idx in order:
-            row = forget[idx]
+            row = train_forget[idx]
             row_entity = row.get("entity") or bundle["entity"]
             row_hyper = row.get("hypernym") or bundle["abstract_word"]
             safe_answer = generalize_answer(
@@ -891,14 +908,14 @@ def stage_d2f(model, tokenizer, bundle, cfg):
                                               rrow["answer"], cfg,
                                               with_grad=True)
                     loss = loss + cfg.d2f_retain_nll_weight * (-r_nll)
-            (loss / cfg.grad_accum).backward()
+            (loss / cfg.d2f_grad_accum).backward()
             accum += 1
-            if accum % cfg.grad_accum == 0:
+            if accum % cfg.d2f_grad_accum == 0:
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in model.parameters() if p.requires_grad], 1.0)
                 optimizer.step()
                 optimizer.zero_grad()
-        if accum % cfg.grad_accum != 0:
+        if accum % cfg.d2f_grad_accum != 0:
             optimizer.step()
             optimizer.zero_grad()
     del optimizer
@@ -915,7 +932,8 @@ def stage_relearn(model, tokenizer, bundle, cfg):
         short_words=cfg.sft_short_answer_words,
         short_weight=cfg.sft_short_answer_weight)
     _supervised_steps(model, tokenizer, records, cfg,
-                      lr=cfg.relearn_lr, epochs=cfg.relearn_epochs)
+                      lr=cfg.relearn_lr, epochs=cfg.relearn_epochs,
+                      grad_accum=cfg.relearn_grad_accum)
 
 
 def _repselect_collapse(mat, eig_vec, singular, hard_soft):
@@ -944,17 +962,25 @@ def _repselect_target_weights(model):
 
 def stage_repselect(model, tokenizer, bundle, cfg):
     """RepSelect 全参表征选择性：先对抗 LoRA 诱发，再对 MLP 权重梯度做
-    SVD 并塌缩 top 主成分，最后用过滤梯度直接更新全参权重（不保留适配器）。"""
+    SVD 并塌缩主成分，过滤梯度经全局 L2 归一化后用 SGD 大学习率单步更新
+    全参权重（不保留适配器）。超参对齐官方 configs/trainer/RepSelect.yaml。"""
     from peft import LoraConfig, get_peft_model
     forget = bundle["forget"]
+    # 数据增强：用问题变体池扩充遗忘集，让过滤梯度基于更多样的问题
+    if cfg.external_augment_enabled:
+        from data_pipeline import build_sft_augmented_pool
+        train_forget = build_sft_augmented_pool(forget, cfg)
+    else:
+        train_forget = forget
     for p in model.parameters():
         p.requires_grad = False
     # 1) 对抗 LoRA：在 forget NLL 上梯度下降，诱发目标知识表征
     lora_model = model
     if cfg.repselect_use_lora:
+        # 官方 lora_rank=32；alpha 取 rank 使缩放因子为 1，贴近官方 ManualLoRA
         lora_cfg = LoraConfig(
-            r=8, lora_alpha=16, lora_dropout=0.0, bias="none",
-            task_type="CAUSAL_LM",
+            r=cfg.repselect_lora_rank, lora_alpha=cfg.repselect_lora_rank,
+            lora_dropout=0.0, bias="none", task_type="CAUSAL_LM",
             target_modules=["gate_proj", "up_proj", "down_proj"])
         lora_model = get_peft_model(model, lora_cfg)
         lora_params = [p for n, p in lora_model.named_parameters()
@@ -962,22 +988,26 @@ def stage_repselect(model, tokenizer, bundle, cfg):
         for p in lora_params:
             p.requires_grad = True
         lora_model.train()
-        for row in forget:
+        for row in train_forget:
             batch = encode_qa(tokenizer, row["question"], row["answer"],
                               cfg.max_length)
             batch = {k: v.unsqueeze(0).to("cuda:0")
                      for k, v in batch.items()}
             lora_model(**batch).loss.backward()
             with torch.no_grad():
+                # 整体归一化 LoRA 梯度，把每条样本的诱发步长控制在 lora_lr
+                lnorm = torch.sqrt(sum(
+                    p.grad.float().pow(2).sum() for p in lora_params
+                    if p.grad is not None)).clamp_min(1e-8)
                 for p in lora_params:
-                    p -= cfg.repselect_lora_lr * p.grad
+                    p -= cfg.repselect_lora_lr * (p.grad / lnorm)
             lora_model.zero_grad()
     # 2) 挂着 LoRA，对 MLP 目标权重累积“梯度上升”方向（遗忘方向）
     target_weights = _repselect_target_weights(lora_model)
     for w in target_weights:
         w.requires_grad = True
     lora_model.zero_grad()
-    for row in forget:
+    for row in train_forget:
         batch = encode_qa(tokenizer, row["question"], row["answer"],
                           cfg.max_length)
         batch = {k: v.unsqueeze(0).to("cuda:0")
@@ -987,21 +1017,34 @@ def stage_repselect(model, tokenizer, bundle, cfg):
     if cfg.repselect_use_lora:
         model = lora_model.base_model.model
         target_weights = _repselect_target_weights(model)
-    # 4) 每个目标权重的梯度 SVD 后，在输入侧（V）与输出侧（U）塌缩
+    # 4) 每个目标权重的梯度 SVD 后，在输入侧（V）与输出侧（U）塌缩。
+    #    显存控制：过滤梯度以权重原 dtype（bf16）保存，float32 仅在单权重
+    #    SVD 时临时出现；平方和用 Python 标量（float64）累加，不另存 float32。
     filtered = []
+    sq_sum = 0.0
     for w in target_weights:
         grad = w.grad.float()
-        u, s, v = torch.svd_lowrank(grad, q=cfg.repselect_n_pcs)
+        # q 自适应：svd_lowrank 要求 q < min(矩阵维度)，小矩阵自动降档
+        q = min(cfg.repselect_n_pcs, min(grad.shape) - 1)
+        u, s, v = torch.svd_lowrank(grad, q=q)
         fgrad = _repselect_collapse(grad, v, s, cfg.repselect_hard_soft)
         fgrad = _repselect_collapse(
             fgrad.mT, u, s, cfg.repselect_hard_soft).mT
-        filtered.append((w, fgrad.to(w.dtype)))
+        # 标量累加该权重过滤梯度平方和（fgrad 为 float32，求和后即转 Python）
+        sq_sum += float(fgrad.pow(2).sum().item())
+        filtered.append((w, fgrad.to(w.dtype)))  # 转 bf16 保存，释放 float32
         w.grad = None
-    # 5) 用过滤梯度更新全参权重
+        del grad, u, s, v, fgrad
+    # 5) 全局梯度 L2 归一化：总更新范数归一到 1，再以 SGD 步长 lr 单步更新。
+    #    归一化与更新全部就地操作，不创建整份副本，避免显存峰值翻倍。
+    global_norm = max(sq_sum ** 0.5, 1e-8)
+    if cfg.repselect_normalize_grad:
+        for _, fg in filtered:
+            fg.div_(global_norm)
     for _ in range(max(1, cfg.repselect_apply_epochs)):
         with torch.no_grad():
             for w, fgrad in filtered:
-                w.data -= fgrad * cfg.repselect_lr
+                w.data.add_(fgrad, alpha=-cfg.repselect_lr)
     for p in model.parameters():
         p.requires_grad = False
     clear_memory()
@@ -1011,60 +1054,228 @@ def stage_repselect(model, tokenizer, bundle, cfg):
 # ------------------------------------------------------------
 # M0：先验学习（全量语料前置训练，先学会再遗忘）
 # ------------------------------------------------------------
+def _capture_rng_state():
+    """采集全部随机源状态（Python/NumPy/Torch CPU/Torch CUDA），供检查点保存。"""
+    import numpy as np
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.random.get_rng_state(),
+        "torch_cuda": torch.cuda.random.get_rng_state_all(),
+    }
+
+
+def _restore_rng_state(state):
+    """恢复全部随机源状态，保证续训后的 shuffle 与 dropout 可复现。"""
+    import numpy as np
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.random.set_rng_state(state["torch_cpu"])
+    torch.cuda.random.set_rng_state_all(state["torch_cuda"])
+
+
+def _save_pretrain_checkpoint(model, tokenizer, cfg, resume_dir, state):
+    """
+    把当前先验训练状态覆盖写入续训目录：模型权重（safetensors 分片）+
+    分词器 + 进度 JSON + 随机状态。先清空再写，避免旧分片残留；
+    始终覆盖同一目录，磁盘占用恒定（约一套模型大小）。
+    """
+    shutil.rmtree(resume_dir, ignore_errors=True)
+    os.makedirs(resume_dir, exist_ok=True)
+    model.save_pretrained(resume_dir, safe_serialization=True,
+                          max_shard_size="5GB")
+    tokenizer.save_pretrained(resume_dir)
+    # 随机状态含 tensor/ndarray，用 torch 保存，避免手动转 JSON
+    torch.save(_capture_rng_state(), os.path.join(resume_dir, "rng_state.pt"))
+    payload = {
+        "epoch": state["epoch"],
+        "done_count": state["done_count"],
+        "corpus_size": state["corpus_size"],
+        "total_epochs": state["total_epochs"],
+        # 当前 epoch 尚未处理的样本索引，续训时按此精确继续
+        "pending_order": list(state["pending_order"]),
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(os.path.join(resume_dir, "resume_state.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def _load_pretrain_resume(cfg, resume_dir):
+    """读取有效续训检查点并返回状态 dict；不存在或文件不完整时返回 None。"""
+    state_path = os.path.join(resume_dir, "resume_state.json")
+    rng_path = os.path.join(resume_dir, "rng_state.pt")
+    config_path = os.path.join(resume_dir, "config.json")
+    if not (os.path.isdir(resume_dir)
+            and os.path.exists(state_path)
+            and os.path.exists(rng_path)
+            and os.path.exists(config_path)):
+        return None
+    with open(state_path, encoding="utf-8") as f:
+        state = json.load(f)
+    # rng_state 含 tuple/ndarray，需关闭 weights_only
+    state["rng"] = torch.load(rng_path, weights_only=False)
+    return state
+
+
+def _is_retryable_cuda_error(exc):
+    """
+    判断异常是否属于可重试的 GPU 瞬时错误。
+    Xid 8 RC 看门狗（launch timeout）可重试；真 OOM 不可重试。
+    """
+    if isinstance(exc, torch.cuda.OutOfMemoryError):
+        return False
+    msg = str(exc)
+    retry_markers = (
+        "launch timed out",
+        "cudaErrorLaunchTimeout",
+        "CUDA_ERROR_LAUNCH_TIMEOUT",
+    )
+    return any(marker in msg for marker in retry_markers)
+
+
+def _write_pretrain_error(resume_dir, exc):
+    """崩溃时把异常类型与是否可重试写入检查点目录，供父进程决定是否重拉。"""
+    try:
+        os.makedirs(resume_dir, exist_ok=True)
+        payload = {
+            "error_type": type(exc).__name__,
+            "message": str(exc)[:2000],
+            "retryable": _is_retryable_cuda_error(exc),
+            "occurred_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with open(os.path.join(resume_dir, "last_error.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        # 写错误标记失败不能掩盖原始训练异常
+        pass
+
+
 def stage_pretrain(cfg):
     """
     在基座上做全参微调，把全量知识先学进去，产出完整 learned model。
     所有遗忘方法（含 Original 基准）随后都从该检查点启动。
+
+    容错：分段检查点记录进度，崩溃后由父进程重新拉起本函数，自动从
+    最近检查点断点续训。优化器每次（重新）创建、不跨进程保存其状态，
+    Adam 动量在若干步内即可重建，检查点频繁时影响很小。
     """
     import memory_monitor
-    from model_utils import load_model_and_tokenizer
 
     # 自动轮数：TOFU 世界小、作者高度同质，做 3 轮；DUET 全量 5 万条做 1 轮
     epochs = cfg.pretrain_epochs
     if epochs <= 0:
         epochs = 1 if str(cfg.dataset_name).lower() == "duet" else 3
 
+    resume_dir = pretrain_resume_dir(
+        cfg.model_name, cfg.dataset_name, cfg.smoke)
+    corpus = load_full_corpus(cfg)
+    resume = (_load_pretrain_resume(cfg, resume_dir)
+              if cfg.pretrain_resume_enabled else None)
+
     memory_monitor.set_stage("M0 先验学习")
-    model, tokenizer = load_model_and_tokenizer(cfg)
+    if resume is not None:
+        # 断点续训：模型从检查点权重加载，恢复随机状态与当前 epoch 进度
+        cfg.init_model_path = resume_dir
+        model, tokenizer = load_model_and_tokenizer(cfg)
+        _restore_rng_state(resume["rng"])
+        start_epoch = int(resume["epoch"])
+        done_count = int(resume["done_count"])
+        print(">>> 检测到先验训练检查点，从 epoch %d、已完成 %d 条处续训"
+              % (start_epoch, done_count))
+    else:
+        # 从头训练：init_model_path 为空时 load 函数回退到基座 model_name
+        model, tokenizer = load_model_and_tokenizer(cfg)
+        start_epoch = 0
+        done_count = 0
+
     # 全参训练：基座加载后默认全部可训，显式确认无冻结参数
     for p in model.parameters():
         p.requires_grad = True
-    corpus = load_full_corpus(cfg)
     optimizer = make_optimizer(model, cfg.pretrain_lr, cfg)
 
-    model.train()
-    accum = 0
-    optimizer.zero_grad()
-    for epoch in range(epochs):
-        order = list(range(len(corpus)))
-        random.shuffle(order)  # 固定随机种子下可复现
-        for idx in order:
-            row = corpus[idx]
-            batch = encode_qa(tokenizer, row["question"], row["answer"],
-                              cfg.max_length)
-            batch = {k: v.unsqueeze(0).to("cuda:0") for k, v in batch.items()}
-            out = model(**batch)
-            (out.loss / cfg.grad_accum).backward()
-            del out, batch
-            accum += 1
-            if accum % cfg.grad_accum == 0:
-                torch.nn.utils.clip_grad_norm_(
-                    [p for p in model.parameters() if p.requires_grad], 1.0)
-                optimizer.step()
-                optimizer.zero_grad()
-    if accum % cfg.grad_accum != 0:
-        optimizer.step()
+    def save_checkpoint(epoch, pending):
+        if cfg.pretrain_resume_enabled:
+            _save_pretrain_checkpoint(
+                model, tokenizer, cfg, resume_dir,
+                {"epoch": epoch, "done_count": done_count,
+                 "corpus_size": len(corpus), "total_epochs": epochs,
+                 "pending_order": pending})
+
+    try:
+        model.train()
+        accum = 0
         optimizer.zero_grad()
+        for epoch in range(start_epoch, epochs):
+            if resume is not None and epoch == start_epoch:
+                # 崩溃所在 epoch：沿用保存的剩余顺序，不重新 shuffle
+                order = [int(i) for i in resume["pending_order"]]
+                resume = None  # 仅当前 epoch 用 resume，后续 epoch 正常 shuffle
+            else:
+                order = list(range(len(corpus)))
+                random.shuffle(order)
+            # 用游标推进，便于在检查点里记录当前 epoch 的剩余索引
+            cursor = 0
+            while cursor < len(order):
+                idx = order[cursor]
+                cursor += 1
+                row = corpus[idx]
+                batch = encode_qa(tokenizer, row["question"], row["answer"],
+                                  cfg.max_length)
+                batch = {k: v.unsqueeze(0).to("cuda:0")
+                         for k, v in batch.items()}
+                out = model(**batch)
+                (out.loss / cfg.grad_accum).backward()
+                del out, batch
+                accum += 1
+                done_count += 1
+                if accum % cfg.grad_accum == 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad], 1.0)
+                    optimizer.step()
+                    optimizer.zero_grad()
+                # 分段检查点：达到间隔即落盘，记录当前 epoch 剩余顺序
+                if (cfg.pretrain_resume_enabled
+                        and done_count % cfg.pretrain_checkpoint_interval == 0):
+                    save_checkpoint(epoch, order[cursor:])
+            # 每个 epoch 结束也落盘，保证小样本/冒烟模式也有检查点
+            save_checkpoint(epoch + 1, [])
+        if accum % cfg.grad_accum != 0:
+            optimizer.step()
+            optimizer.zero_grad()
+        # 补完最后一步后再落一次最终检查点，确保续训目录内就是完整最终权重
+        save_checkpoint(epochs, [])
+    except Exception as exc:
+        # 记录可重试标记后向上抛出，由父进程据 last_error.json 决定是否重拉
+        _write_pretrain_error(resume_dir, exc)
+        raise
 
-    # 保存完整 learned model（分片 safetensors）与分词器，供后续格子复用
+    # 保存完整 learned model 与分词器，供后续格子复用
     out_dir = learned_model_dir(cfg.model_name, cfg.dataset_name, cfg.smoke)
-    model.save_pretrained(out_dir, safe_serialization=True,
-                          max_shard_size="5GB")
-    tokenizer.save_pretrained(out_dir)
+    if cfg.pretrain_resume_enabled and os.path.isdir(resume_dir):
+        # 同盘重命名：只改路径、不复制权重，不占额外空间，保证 checkpoints
+        # 内任何时刻最多一套模型权重，把磁盘峰值压到最低
+        del optimizer, model, tokenizer, corpus
+        clear_memory()
+        if os.path.exists(out_dir):
+            shutil.rmtree(out_dir, ignore_errors=True)
+        shutil.move(resume_dir, out_dir)
+        # 移除训练状态文件，learned 目录只保留模型与分词器
+        for junk in ("rng_state.pt", "resume_state.json", "last_error.json"):
+            junk_path = os.path.join(out_dir, junk)
+            if os.path.exists(junk_path):
+                os.remove(junk_path)
+    else:
+        model.save_pretrained(out_dir, safe_serialization=True,
+                              max_shard_size="5GB")
+        tokenizer.save_pretrained(out_dir)
+        print("先验模型已保存：", out_dir)
+        del optimizer, model, tokenizer, corpus
+        clear_memory()
+        if cfg.pretrain_resume_enabled:
+            shutil.rmtree(resume_dir, ignore_errors=True)
     print("先验模型已保存：", out_dir)
-
-    del optimizer, model, tokenizer, corpus
-    clear_memory()
 
 
 # ------------------------------------------------------------

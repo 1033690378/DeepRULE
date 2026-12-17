@@ -27,8 +27,8 @@ from dataclasses import asdict
 
 import torch
 
-from config import (BASE_DIR, Config, LOCAL_MODEL_DIR, learned_model_dir,
-                    make_run_dir, set_seed)
+from config import (ABLATION_DIR, BASE_DIR, Config, LOCAL_MODEL_DIR,
+                    learned_model_dir, make_run_dir, set_seed)
 from data_pipeline import load_data
 from model_utils import clear_memory
 from trainer import learn_gate_check, stage_pretrain, train_pipeline
@@ -292,7 +292,8 @@ def main():
 
     # 本次运行的独立结果目录：模型-变体标签-种子数 时间戳
     model_ref = args.model or LOCAL_MODEL_DIR
-    run_dir = make_run_dir(model_ref, args.variants, args.seeds)
+    run_dir = make_run_dir(model_ref, args.variants, args.seeds,
+                           base_dir=ABLATION_DIR)
     write_manifest(run_dir, args)
     print("本次运行结果目录：", run_dir)
     total = len(datasets) * len(names) * len(seeds)

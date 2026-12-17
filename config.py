@@ -31,11 +31,16 @@ import pandas as pd
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 实验结果统一放到 results/ 下，后期画图直接读这里的 CSV
 RESULT_DIR = os.path.join(BASE_DIR, "results")
+# 消融实验结果独立放到 ablation/ 下，与主实验结果分开管理
+ABLATION_DIR = os.path.join(BASE_DIR, "ablation")
 # 模型检查点（只保存 LoRA 适配器，体积小）
 CKPT_DIR = os.path.join(BASE_DIR, "checkpoints")
 # 先验模型（learned model）目录：全量语料前置训练产物，所有遗忘方法共用同一
 # 起点，按「模型-数据集」分子目录，不进 results 运行目录
 LEARNED_DIR = os.path.join(CKPT_DIR, "learned")
+# 先验训练断点续训临时目录：分段检查点（模型权重+进度+随机状态）落这里，
+# 训练正常完成后自动删除；崩溃后由新子进程据此续训
+PRETRAIN_RESUME_DIR = os.path.join(CKPT_DIR, "pretrain_resume")
 # 本地模型目录：模型已手动下载到 model/ 下，直接读本地文件夹、不依赖 HF 缓存
 # 当前默认模型为 Llama-3.1-8B-Instruct（8B 正式主实验，需在 48GB 云端训练）
 LOCAL_MODEL_DIR = os.path.join(BASE_DIR, "model", "Llama-3.1-8B-Instruct")
@@ -217,6 +222,15 @@ class Config:
     pretrain_lr: float = 2.0e-5       # 全参学习率，知识注入常用 1e-5~2e-5 量级
     pretrain_epochs: int = 0          # 0=自动：TOFU 3 轮、DUET 1 轮
     pretrain_max_samples: int = 0     # 0=全量；冒烟模式自动覆盖为小样本
+    # 先验训练容错：分段检查点 + 进程级重试 + 断点续训，专门应对 Blackwell
+    # 开源驱动偶发的 RC 看门狗 Xid 8（launch timeout，GPU 约 15 秒自动恢复）
+    pretrain_resume_enabled: bool = True    # 是否启用分段检查点与断点续训
+    # 每处理多少条样本落一次检查点（覆盖写同一目录，磁盘占用恒定）
+    pretrain_checkpoint_interval: int = 2000
+    # 父进程对先验子进程的最大自动重试次数（每次都从最近检查点续训）
+    pretrain_max_retries: int = 5
+    # 重试前等待秒数：留足 GPU 自动恢复时间（Xid 8 约 15 秒恢复）
+    pretrain_retry_wait_s: int = 30
     # M0 学会验收闸门：训练后在遗忘/保留探针上判正确率，不达标自动加轮重训
     learn_gate_enabled: bool = True
     learn_gate_threshold: float = 0.6   # 探针综合正确率达到该值才放行遗忘
@@ -377,36 +391,49 @@ class Config:
 
     # ============================================================
     # 外部论文对比方法（CSD / D2F / ReLearn / RepSelect）
-    # 每个方法的超参尽量对齐原论文/官方代码的默认口径，便于公平比较。
+    # 超参按各官方仓库默认脚本口径对齐（LoRA 形态），并统一开启问题变体
+    # 数据增强，避免因训练强度不足而低估原方法的真实水平。
     # ============================================================
+    # 统一数据增强开关：外部方法是否用问题变体池扩充遗忘集
+    external_augment_enabled: bool = True
+
     # ---------- CSD：反事实自蒸馏（Findings of EMNLP 2026）----------
-    csd_lr: float = 1.0e-5              # LoRA 自蒸馏学习率
-    csd_epochs: int = 1                 # 自蒸馏轮数
-    csd_num_counterfactual: int = 2     # 每题使用的反事实上下文数 K
+    # 官方 run_csd_lora.sh：lr 3e-5、epochs 3、K=3、accum 4、temp 1.0
+    csd_lr: float = 3.0e-5              # LoRA 自蒸馏学习率
+    csd_epochs: int = 3                 # 自蒸馏轮数
+    csd_num_counterfactual: int = 3     # 每题使用的反事实上下文数 K
+    csd_grad_accum: int = 4             # 该阶段梯度累积步数
     csd_rollout_max_new_tokens: int = 64  # on-policy 采样长度
-    csd_rollout_temperature: float = 0.8   # on-policy 采样温度
+    csd_rollout_temperature: float = 1.0   # on-policy 采样温度
     csd_rollout_top_p: float = 0.95
     csd_retain_kl_weight: float = 0.1   # retain 侧 KL 锚定权重
 
     # ---------- D2F：解耦遗忘（EMNLP 2026 主会）----------
+    # 官方 config.json：lr 3e-6、epochs 2、accum 1（本就温和，重点在增强数据）
     d2f_lr: float = 3.0e-6              # 论文口径 LoRA 学习率
     d2f_epochs: int = 2                  # 论文口径训练轮数
+    d2f_grad_accum: int = 1              # 该阶段梯度累积步数
     d2f_beta: float = 0.1                # 参考 DPO 的 beta
     d2f_entity_weight: float = 4.0        # 实体 span token 加权倍数
     d2f_retain_kl_weight: float = 0.18    # retain KL 权重
     d2f_retain_nll_weight: float = 0.1    # retain NLL 权重
 
     # ---------- ReLearn：以学习代遗忘（arXiv:2502.11190）----------
-    relearn_lr: float = 1.0e-5            # 正向 SFT 学习率
+    # 官方 tofu-relearn.sh：lr 1e-4、epochs 2、accum 4
+    relearn_lr: float = 1.0e-4            # 正向 SFT 学习率
     relearn_epochs: int = 2                # 正向 SFT 轮数
+    relearn_grad_accum: int = 4            # 该阶段梯度累积步数
 
     # ---------- RepSelect：表征选择性（EACL 2027 主会）----------
-    repselect_lr: float = 1.0e-5          # 应用过滤梯度的学习率
-    repselect_n_pcs: int = 4              # SVD 保留/塌缩的主成分数
-    repselect_lora_lr: float = 2.0e-5     # 对抗 LoRA 学习率
+    # 官方 RepSelect.yaml：SGD、lr 0.2、n_pcs 512、lora_lr 0.2、rank 32、单步
+    repselect_lr: float = 0.2             # 应用过滤梯度的学习率（SGD 步长）
+    repselect_n_pcs: int = 512            # SVD 保留/塌缩的主成分数
+    repselect_lora_lr: float = 0.2        # 对抗 LoRA 学习率
+    repselect_lora_rank: int = 32         # 对抗 LoRA 秩
     repselect_use_lora: bool = True        # 是否先做对抗 LoRA 诱发
     repselect_hard_soft: str = "soft"      # 塌缩方式：hard/soft/quadratic
     repselect_apply_epochs: int = 1        # 应用过滤梯度的次数
+    repselect_normalize_grad: bool = True  # 全局梯度 L2 归一化（大 lr 安全闸）
 
     # ---------- C2：RTT 恢复攻击 ----------
     rtt_ratios: tuple = (0.05, 0.10, 0.20)
@@ -468,7 +495,8 @@ class Config:
             self.forget_gate_probe_per_entity = 4
         # 3) 按模型名应用规格（层数、块数、LoRA 目标、架构族等）
         self.apply_model_spec()
-        for d in (RESULT_DIR, CKPT_DIR, LEARNED_DIR):
+        for d in (RESULT_DIR, ABLATION_DIR, CKPT_DIR, LEARNED_DIR,
+                  PRETRAIN_RESUME_DIR):
             os.makedirs(d, exist_ok=True)
 
     def apply_model_spec(self):
@@ -562,13 +590,29 @@ def learned_model_dir(model_name, dataset_name, smoke=False):
     return os.path.join(LEARNED_DIR, name)
 
 
-def make_run_dir(model_name, method_label, seed_label):
+def pretrain_resume_dir(model_name, dataset_name, smoke=False):
     """
-    每次运行在 results/ 下创建一个独立文件夹，命名规则：
+    返回先验训练断点续训目录：checkpoints/pretrain_resume/<模型名>-<数据集>[-smoke]。
+    与最终 learned model 隔离，正常完成后由训练器删除；冒烟产物单独后缀。
+    """
+    model_tag = os.path.basename(os.path.normpath(model_name))
+    if model_tag.endswith("-Instruct"):
+        model_tag = model_tag[:-len("-Instruct")]
+    suffix = "-smoke" if smoke else ""
+    name = "%s-%s%s" % (_sanitize_name(model_tag),
+                        _sanitize_name(str(dataset_name).lower()), suffix)
+    return os.path.join(PRETRAIN_RESUME_DIR, name)
+
+
+def make_run_dir(model_name, method_label, seed_label, base_dir=None):
+    """
+    在指定根目录下创建一个独立文件夹，默认根目录为 results/；消融实验
+    传入 ABLATION_DIR 时，结果统一落到 ablation/。命名规则：
         模型名-方法标签-种子数 年-月-日 时-分-秒
-    时间用连字符（冒号在 Windows 文件夹名中非法）；同一秒内重复运行追加序号。
+    时间用连字符（冒号在 Windows 文件夹名非法）；同一秒内重复运行追加序号。
     模型名末尾的 "-Instruct" 去掉，使目录名简洁（如 Llama-3.1-8B）。
     """
+    base_dir = base_dir or RESULT_DIR
     model_tag = os.path.basename(os.path.normpath(model_name))
     if model_tag.endswith("-Instruct"):
         model_tag = model_tag[:-len("-Instruct")]
@@ -579,10 +623,10 @@ def make_run_dir(model_name, method_label, seed_label):
         _sanitize_name(str(seed_label)),
         stamp,
     )
-    run_dir = os.path.join(RESULT_DIR, base_name)
+    run_dir = os.path.join(base_dir, base_name)
     candidate, suffix = run_dir, 2
     while os.path.exists(candidate):
-        candidate = os.path.join(RESULT_DIR, "%s %d" % (base_name, suffix))
+        candidate = os.path.join(base_dir, "%s %d" % (base_name, suffix))
         suffix += 1
     os.makedirs(candidate, exist_ok=False)
     return candidate
