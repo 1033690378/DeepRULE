@@ -28,6 +28,9 @@ dist/
 .coverage.*
 htmlcov/
 .tox/
+llm-unlearning记录.txt
+llm-unlearning记录1.txt
+llm-unlearning记录2.txt
 
 # ---------- Jupyter ----------
 .ipynb_checkpoints/
